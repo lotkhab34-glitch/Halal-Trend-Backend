@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express from 'express';
 import cors from 'cors';
 import mongoose from 'mongoose';
@@ -8,15 +9,20 @@ import { GoogleGenerativeAI } from '@google/generative-ai';
 
 const app = express();
 
-// 🔹 เปิดรับ CORS (หาก Deploy หน้าบ้าน Vercel ใหม่เสร็จแล้ว สามารถใส่ FRONTEND_URL ใน Render เพื่อล็อกโดเมนได้)
-const FRONTEND_URL = (process.env.FRONTEND_URL || '').trim();
-app.use(cors({ origin: FRONTEND_URL || '*' }));
-app.use(express.json());
+// 🔹 เปิดรับ CORS พร้อมอนุญาต Header 'x-sync-pin' สำหรับระบบ Cloud Sync (Guest Mode + PIN)
+const FRONTEND_URL = (process.env.FRONTEND_URL || '').trim().replace(/\/+$/, '');
+app.use(cors({
+    origin: FRONTEND_URL || '*',
+    methods: ['GET', 'POST', 'PUT', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'x-sync-pin']
+}));
+app.use(express.json({ limit: '1mb' }));
 
 // 🛡️ ตัวแปรลับจาก Render Environment Variables
 const MONGODB_URI = (process.env.MONGODB_URI || '').trim();
 const ALPHA_VANTAGE_API_KEY = (process.env.ALPHA_VANTAGE_API_KEY || '').trim();
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const SYNC_PIN = (process.env.SYNC_PIN || '').trim();
 
 // 📲 แยกช่องแจ้งเตือน Telegram 2 บอท (หากไม่ตั้งแยก ระบบจะใช้ TELEGRAM_TOKEN / TELEGRAM_CHAT_ID เป็นค่าหลักให้เอง)
 const DEFAULT_TG_TOKEN = (process.env.TELEGRAM_TOKEN || '').trim();
@@ -37,9 +43,12 @@ const TG_CHANNELS = {
 const GEMINI_MODELS = ['gemini-3.0-flash', 'gemini-2.5-flash'];
 let activeGeminiModel = null;
 
-// 🔹 เชื่อมต่อ MongoDB (เก็บสถานะเทรนด์และบทวิเคราะห์ AI ถาวร ไม่เสียโควต้า AI ซ้ำตอนรีสตาร์ต)
+// 🔹 เชื่อมต่อ MongoDB (เก็บสถานะเทรนด์ บทวิเคราะห์ AI และพอร์ตซิงค์ข้ามเครื่องถาวร)
 let isDbConnected = false;
 if (MONGODB_URI) {
+    mongoose.connection.on('connected', () => { isDbConnected = true; });
+    mongoose.connection.on('disconnected', () => { isDbConnected = false; });
+
     mongoose.connect(MONGODB_URI)
         .then(() => {
             isDbConnected = true;
@@ -59,6 +68,74 @@ const stockSchema = new mongoose.Schema({
     aiUpdatedAt: Number
 });
 const Stock = mongoose.model('Stock', stockSchema);
+
+// ☁️ โครงสร้างตารางเก็บพอร์ตส่วนตัวสำหรับซิงค์ข้ามอุปกรณ์ (คอม / iPad / มือถือ)
+const userPortfolioSchema = new mongoose.Schema({
+    ownerKey: { type: String, unique: true, default: 'primary' },
+    portfolio: { type: mongoose.Schema.Types.Mixed, default: {} },
+    holdings: { type: mongoose.Schema.Types.Mixed, default: {} },
+    favorites: { type: [String], default: [] },
+    purificationLogs: { type: [mongoose.Schema.Types.Mixed], default: [] },
+    updatedAt: { type: Number, default: 0 }
+}, { minimize: false });
+const UserPortfolio = mongoose.model('UserPortfolio', userPortfolioSchema);
+
+// 🔐 ระบบตรวจรหัส PIN + กันเดารหัสซ้ำ (Rate Limit 10 ครั้ง / 15 นาทีต่อ IP)
+const pinFailTracker = new Map();
+const PIN_MAX_FAILS = 10;
+const PIN_WINDOW_MS = 15 * 60 * 1000;
+
+function safeComparePin(inputPin, expectedPin) {
+    const a = Buffer.from(String(inputPin || ''), 'utf8');
+    const b = Buffer.from(String(expectedPin || ''), 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+}
+
+function getClientIp(req) {
+    const forwarded = req.headers['x-forwarded-for'];
+    if (typeof forwarded === 'string' && forwarded.trim()) {
+        return forwarded.split(',')[0].trim();
+    }
+    return req.socket?.remoteAddress || 'unknown';
+}
+
+function requireSyncPin(req, res, next) {
+    if (!SYNC_PIN) {
+        return res.status(503).json({
+            ok: false,
+            error: 'ยังไม่ได้ตั้งค่า SYNC_PIN ใน Render Environment Variables'
+        });
+    }
+
+    const ip = getClientIp(req);
+    const now = Date.now();
+    const record = pinFailTracker.get(ip);
+
+    if (record && now < record.resetAt && record.count >= PIN_MAX_FAILS) {
+        const waitMin = Math.ceil((record.resetAt - now) / 60000);
+        return res.status(429).json({
+            ok: false,
+            error: `กรอกรหัส PIN ผิดหลายครั้ง กรุณารอ ${waitMin} นาทีแล้วลองใหม่`
+        });
+    }
+
+    const providedPin = String(req.headers['x-sync-pin'] || '').trim();
+    if (!providedPin || !safeComparePin(providedPin, SYNC_PIN)) {
+        const nextCount = (record && now < record.resetAt) ? record.count + 1 : 1;
+        pinFailTracker.set(ip, {
+            count: nextCount,
+            resetAt: (record && now < record.resetAt) ? record.resetAt : now + PIN_WINDOW_MS
+        });
+        return res.status(401).json({
+            ok: false,
+            error: 'รหัส PIN ไม่ถูกต้อง'
+        });
+    }
+
+    pinFailTracker.delete(ip);
+    next();
+}
 
 // 🌎 ตะกร้าหุ้นรวม 36 บริษัท (BDS-Free & Global Megatrends: US 25 ตัว + TH 11 ตัว)
 const WATCHLIST = [
@@ -579,8 +656,9 @@ cron.schedule('30 21 * * *', () => {
     sendTelegram('TREND', '✅ <b>[Health Check - ตลาดอเมริกา]</b> บอท All-in-One ตื่นอยู่ครับ! เตรียมสแกน US 🇺🇸');
 }, { scheduled: true, timezone: 'Asia/Bangkok' });
 
+// 🌐 Public Endpoints (Guest Mode — ทุกคนดูข้อมูลหุ้นได้โดยไม่ต้องใส่ PIN)
 app.get('/', (req, res) => {
-    res.send(`🚀 Halal Trend PRO All-in-One Backend (36 Tickers · EMA 50/200 + RSI Wilder's · AI: ${activeGeminiModel || GEMINI_MODELS[0]}) ทำงานปกติ!`);
+    res.send(`🚀 Halal Trend PRO All-in-One Backend (36 Tickers · EMA 50/200 + RSI Wilder's · AI: ${activeGeminiModel || GEMINI_MODELS[0]} · Cloud Sync: ${SYNC_PIN ? 'PIN Protected' : 'Not Configured'}) ทำงานปกติ!`);
 });
 
 app.get('/api/stocks', (req, res) => {
@@ -590,6 +668,83 @@ app.get('/api/stocks', (req, res) => {
         total: WATCHLIST.length,
         data: Object.values(cacheData)
     });
+});
+
+// ☁️ Cloud Sync Endpoints (เฉพาะเจ้าของที่กรอกรหัส PIN ถูกต้องเท่านั้น)
+app.get('/api/portfolio', requireSyncPin, async (req, res) => {
+    if (mongoose.connection.readyState !== 1) {
+        return res.status(503).json({
+            ok: false,
+            error: 'ฐานข้อมูล MongoDB ยังไม่พร้อมเชื่อมต่อ'
+        });
+    }
+
+    try {
+        const doc = await UserPortfolio.findOne({ ownerKey: 'primary' }).lean();
+        if (!doc) {
+            return res.json({ ok: true, exists: false, data: null });
+        }
+        return res.json({
+            ok: true,
+            exists: true,
+            data: {
+                portfolio: doc.portfolio || {},
+                holdings: doc.holdings || {},
+                favorites: Array.isArray(doc.favorites) ? doc.favorites : [],
+                purificationLogs: Array.isArray(doc.purificationLogs) ? doc.purificationLogs : [],
+                updatedAt: doc.updatedAt || 0
+            }
+        });
+    } catch (err) {
+        console.error('❌ โหลดพอร์ตจาก MongoDB พลาด:', err.message);
+        return res.status(500).json({ ok: false, error: 'โหลดข้อมูลจากฐานข้อมูลไม่สำเร็จ' });
+    }
+});
+
+app.put('/api/portfolio', requireSyncPin, async (req, res) => {
+    if (mongoose.connection.readyState !== 1) {
+        return res.status(503).json({
+            ok: false,
+            error: 'ฐานข้อมูล MongoDB ยังไม่พร้อมเชื่อมต่อ'
+        });
+    }
+
+    try {
+        const body = req.body || {};
+        const cleanPortfolio = (body.portfolio && typeof body.portfolio === 'object' && !Array.isArray(body.portfolio))
+            ? body.portfolio
+            : {};
+        const cleanHoldings = (body.holdings && typeof body.holdings === 'object' && !Array.isArray(body.holdings))
+            ? body.holdings
+            : {};
+        const cleanFavorites = Array.isArray(body.favorites)
+            ? body.favorites.filter(t => typeof t === 'string').slice(0, 60)
+            : [];
+        const cleanLogs = Array.isArray(body.purificationLogs)
+            ? body.purificationLogs.slice(0, 50)
+            : [];
+        const updatedAt = Date.now();
+
+        await UserPortfolio.findOneAndUpdate(
+            { ownerKey: 'primary' },
+            {
+                $set: {
+                    ownerKey: 'primary',
+                    portfolio: cleanPortfolio,
+                    holdings: cleanHoldings,
+                    favorites: cleanFavorites,
+                    purificationLogs: cleanLogs,
+                    updatedAt
+                }
+            },
+            { upsert: true, new: true }
+        );
+
+        return res.json({ ok: true, updatedAt });
+    } catch (err) {
+        console.error('❌ บันทึกพอร์ตลง MongoDB พลาด:', err.message);
+        return res.status(500).json({ ok: false, error: 'บันทึกข้อมูลลงฐานข้อมูลไม่สำเร็จ' });
+    }
 });
 
 const PORT = process.env.PORT || 3000;
